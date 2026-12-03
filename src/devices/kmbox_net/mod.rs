@@ -1,14 +1,15 @@
 //! KMBox Net: a USB passthrough box controlled over UDP.
 //!
 //! Protocol reference: <https://github.com/kvmaibox/kmboxnet> (`c++_demo/NetConfig`).
+//! Use [`KMBoxNet`] (blocking) or, with the `tokio` feature, [`AsyncKMBoxNet`].
 
 use std::{
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket},
+    net::{Ipv4Addr, ToSocketAddrs, UdpSocket},
     time::Duration,
 };
 
-use log::{debug, info, trace, warn};
+use log::{debug, info};
 
 use crate::{
     button_state::{ButtonState, MwheelState},
@@ -18,13 +19,18 @@ use crate::{
 };
 
 use errors::{KMBoxNetConnectionError, KMBoxNetSendError};
-use protocol::{button, Cmd, Head, KeyboardReport, MouseReport, Payload, MAX_PACKET_LEN};
+use session::{MouseButton, Packet, ReplyCheck, Session};
 
+#[cfg(feature = "tokio")]
+mod async_net;
 pub mod errors;
 mod keyboard;
 mod monitor;
 mod protocol;
+mod session;
 
+#[cfg(feature = "tokio")]
+pub use async_net::{AsyncKMBoxNet, AsyncKMBoxNetMonitor};
 pub use monitor::{KMBoxNetMonitor, MonitorKeyboard, MonitorMouse, MonitorReport};
 
 /// Bits for [`KMBoxNet::mask_mouse`]: which parts of the physical mouse the box ignores.
@@ -96,43 +102,19 @@ impl KMBoxNetConfig {
 #[derive(Debug)]
 pub struct KMBoxNet {
     socket: UdpSocket,
-    mac: u32,
-    index: u32,
-    buttons: u8,
-    keyboard: KeyboardReport,
-    mouse_mask: u8,
+    session: Session,
     timeout: Duration,
 }
 
 impl KMBoxNet {
     pub fn new(config: KMBoxNetConfig) -> Result<Self, KMBoxNetConnectionError> {
-        let mac = protocol::parse_uuid(&config.uuid).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "KMBox Net uuid must be the 8 hex digits shown on the box, got {:?}",
-                    config.uuid
-                ),
-            )
-        })?;
+        let mac = session::parse_uuid(&config)?;
         let addr = (config.ip.as_str(), config.port)
             .to_socket_addrs()?
             .next()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "{}:{} did not resolve to an address",
-                        config.ip, config.port
-                    ),
-                )
-            })?;
+            .ok_or_else(|| session::no_address(&config))?;
 
-        let local: SocketAddr = match addr {
-            SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
-            SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
-        };
-        let socket = UdpSocket::bind(local)?;
+        let socket = UdpSocket::bind(session::unspecified_for(addr))?;
         // Connecting a UDP socket makes the OS drop datagrams from anyone but the box.
         socket.connect(addr)?;
         socket.set_read_timeout(Some(config.timeout))?;
@@ -140,27 +122,11 @@ impl KMBoxNet {
 
         let km = Self {
             socket,
-            mac,
-            index: 0,
-            buttons: 0,
-            keyboard: KeyboardReport::default(),
-            mouse_mask: 0,
+            session: Session::new(mac),
             timeout: config.timeout,
         };
-        let head = Head {
-            mac,
-            rand: rand::random(),
-            indexpts: 0,
-            cmd: Cmd::Connect as u32,
-        };
-        km.transact(head, Payload::None)
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("no reply from KMBox Net at {addr}; check ip, port and uuid"),
-                ),
-                _ => e,
-            })?;
+        km.transact(&km.session.connect())
+            .map_err(|e| session::connect_error(e, addr))?;
         info!("KMBox Net connected at {addr}");
         Ok(km)
     }
@@ -174,36 +140,34 @@ impl KMBoxNet {
     }
 
     pub fn keyboard_keydown(&mut self, key: KeyboardKey) -> Result<(), KMBoxNetSendError> {
-        let hid = key_code(key)?;
-        self.keyboard.press(hid);
-        self.keyboard_command()
+        let packet = self.session.key_down(key)?;
+        self.send(packet)
     }
 
     pub fn keyboard_keyup(&mut self, key: KeyboardKey) -> Result<(), KMBoxNetSendError> {
-        let hid = key_code(key)?;
-        self.keyboard.release(hid);
-        self.keyboard_command()
+        let packet = self.session.key_up(key)?;
+        self.send(packet)
     }
 
     pub fn mouse_left_click(
         &mut self,
         state: impl Into<ButtonState>,
     ) -> Result<(), KMBoxNetSendError> {
-        self.button(Cmd::MouseLeft, button::LEFT, state.into())
+        self.button(MouseButton::Left, state.into())
     }
 
     pub fn mouse_right_click(
         &mut self,
         state: impl Into<ButtonState>,
     ) -> Result<(), KMBoxNetSendError> {
-        self.button(Cmd::MouseRight, button::RIGHT, state.into())
+        self.button(MouseButton::Right, state.into())
     }
 
     pub fn mouse_middle_click(
         &mut self,
         state: impl Into<ButtonState>,
     ) -> Result<(), KMBoxNetSendError> {
-        self.button(Cmd::MouseMiddle, button::MIDDLE, state.into())
+        self.button(MouseButton::Middle, state.into())
     }
 
     /// Back / "mouse 4".
@@ -211,9 +175,7 @@ impl KMBoxNet {
         &mut self,
         state: impl Into<ButtonState>,
     ) -> Result<(), KMBoxNetSendError> {
-        // The vendor library sends side buttons with the right-button command code;
-        // the box acts on the button bits.
-        self.button(Cmd::MouseRight, button::SIDE1, state.into())
+        self.button(MouseButton::Side1, state.into())
     }
 
     /// Forward / "mouse 5".
@@ -221,34 +183,19 @@ impl KMBoxNet {
         &mut self,
         state: impl Into<ButtonState>,
     ) -> Result<(), KMBoxNetSendError> {
-        self.button(Cmd::MouseRight, button::SIDE2, state.into())
+        self.button(MouseButton::Side2, state.into())
     }
 
     /// Scroll the wheel; positive is up.
     pub fn mouse_wheel(&mut self, state: impl Into<MwheelState>) -> Result<(), KMBoxNetSendError> {
-        let wheel: i32 = state.into().into();
-        self.mouse_command(
-            Cmd::MouseWheel,
-            rand::random(),
-            MouseReport {
-                wheel,
-                ..self.mouse_report()
-            },
-        )
+        let packet = self.session.wheel(state.into().into());
+        self.send(packet)
     }
 
     /// Move the mouse relative to its current position in one step. +x is right, +y is down.
     pub fn mouse_move(&mut self, position: impl Into<[i32; 2]>) -> Result<(), KMBoxNetSendError> {
-        let [x, y] = position.into();
-        self.mouse_command(
-            Cmd::MouseMove,
-            rand::random(),
-            MouseReport {
-                x,
-                y,
-                ..self.mouse_report()
-            },
-        )
+        let packet = self.session.mouse_move(position.into());
+        self.send(packet)
     }
 
     /// Move relative to the current position, letting the box spread the movement over
@@ -258,16 +205,8 @@ impl KMBoxNet {
         position: impl Into<[i32; 2]>,
         duration: Duration,
     ) -> Result<(), KMBoxNetSendError> {
-        let [x, y] = position.into();
-        self.mouse_command(
-            Cmd::MouseAutoMove,
-            millis(duration),
-            MouseReport {
-                x,
-                y,
-                ..self.mouse_report()
-            },
-        )
+        let packet = self.session.mouse_move_auto(position.into(), duration);
+        self.send(packet)
     }
 
     /// Move relative to the current position along a Bezier curve with control
@@ -279,157 +218,83 @@ impl KMBoxNet {
         control1: [i32; 2],
         control2: [i32; 2],
     ) -> Result<(), KMBoxNetSendError> {
-        let [x, y] = position.into();
-        self.mouse_command(
-            Cmd::BezierMove,
-            millis(duration),
-            MouseReport {
-                x,
-                y,
-                points: [control1[0], control1[1], control2[0], control2[1]],
-                ..self.mouse_report()
-            },
-        )
+        let packet = self
+            .session
+            .mouse_move_bezier(position.into(), duration, control1, control2);
+        self.send(packet)
     }
 
     /// Make the box ignore parts of the physical mouse, see [`mouse_mask`].
     /// Replaces the previous mouse mask.
     pub fn mask_mouse(&mut self, mask: u8) -> Result<(), KMBoxNetSendError> {
-        self.mouse_mask = mask;
-        self.command(Cmd::MaskMouse, mask.into(), Payload::None)
+        let packet = self.session.mask_mouse(mask);
+        self.send(packet)
     }
 
     /// Make the box ignore a key on the physical keyboard.
     pub fn mask_keyboard_key(&mut self, key: KeyboardKey) -> Result<(), KMBoxNetSendError> {
-        let rand = u32::from(self.mouse_mask) | u32::from(key_code(key)?) << 8;
-        self.command(Cmd::MaskMouse, rand, Payload::None)
+        let packet = self.session.mask_keyboard_key(key)?;
+        self.send(packet)
     }
 
     /// Stop ignoring a key on the physical keyboard.
     pub fn unmask_keyboard_key(&mut self, key: KeyboardKey) -> Result<(), KMBoxNetSendError> {
-        let rand = u32::from(self.mouse_mask) | u32::from(key_code(key)?) << 8;
-        self.command(Cmd::UnmaskAll, rand, Payload::None)
+        let packet = self.session.unmask_keyboard_key(key)?;
+        self.send(packet)
     }
 
     /// Remove all masks set with [`mask_mouse`](Self::mask_mouse) and
     /// [`mask_keyboard_key`](Self::mask_keyboard_key).
     pub fn unmask_all(&mut self) -> Result<(), KMBoxNetSendError> {
-        self.mouse_mask = 0;
-        self.command(Cmd::UnmaskAll, 0, Payload::None)
+        let packet = self.session.unmask_all();
+        self.send(packet)
     }
 
     /// Ask the box to send the state of its physical mouse and keyboard to UDP `port`
     /// on this machine, and return a socket listening there.
     pub fn monitor(&mut self, port: u16) -> Result<KMBoxNetMonitor, KMBoxNetConnectionError> {
-        if port == 0 {
-            return Err(KMBoxNetConnectionError(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "monitor port must not be 0",
-            )));
-        }
+        let packet = self.session.monitor(port)?;
         // Bind before enabling so no report is lost.
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
         socket.set_read_timeout(Some(self.timeout))?;
-        self.command(Cmd::Monitor, u32::from(port) | 0xaa55 << 16, Payload::None)?;
+        self.send(packet)?;
         debug!("KMBox Net monitor enabled on port {port}");
         Ok(KMBoxNetMonitor::new(socket))
     }
 
     /// Tell the box to stop sending monitor reports.
     pub fn stop_monitor(&mut self) -> Result<(), KMBoxNetSendError> {
-        self.command(Cmd::Monitor, 0, Payload::None)
+        let packet = self.session.stop_monitor();
+        self.send(packet)
     }
 
     /// Reboot the box. The connection is unusable afterwards.
     pub fn reboot(mut self) -> Result<(), KMBoxNetSendError> {
         debug!("rebooting KMBox Net");
-        self.command(Cmd::Reboot, rand::random(), Payload::None)
+        let packet = self.session.reboot();
+        self.send(packet)
     }
 
-    fn mouse_report(&self) -> MouseReport {
-        MouseReport {
-            buttons: self.buttons,
-            ..Default::default()
-        }
+    fn button(&mut self, button: MouseButton, state: ButtonState) -> Result<(), KMBoxNetSendError> {
+        let packet = self.session.button(button, state);
+        self.send(packet)
     }
 
-    fn button(&mut self, cmd: Cmd, bit: u8, state: ButtonState) -> Result<(), KMBoxNetSendError> {
-        match state {
-            ButtonState::Pressed => self.buttons |= bit,
-            ButtonState::Released => self.buttons &= !bit,
-        }
-        self.mouse_command(cmd, rand::random(), self.mouse_report())
-    }
-
-    fn mouse_command(
-        &mut self,
-        cmd: Cmd,
-        rand: u32,
-        report: MouseReport,
-    ) -> Result<(), KMBoxNetSendError> {
-        self.command(cmd, rand, Payload::Mouse(report))
-    }
-
-    fn keyboard_command(&mut self) -> Result<(), KMBoxNetSendError> {
-        self.command(
-            Cmd::KeyboardAll,
-            rand::random(),
-            Payload::Keyboard(self.keyboard),
-        )
-    }
-
-    fn command(&mut self, cmd: Cmd, rand: u32, payload: Payload) -> Result<(), KMBoxNetSendError> {
-        self.index = self.index.wrapping_add(1);
-        let head = Head {
-            mac: self.mac,
-            rand,
-            indexpts: self.index,
-            cmd: cmd as u32,
-        };
-        Ok(self.transact(head, payload)?)
+    fn send(&self, packet: Packet) -> Result<(), KMBoxNetSendError> {
+        Ok(self.transact(&packet)?)
     }
 
     /// Send one packet and wait for the box's reply to it.
-    fn transact(&self, head: Head, payload: Payload) -> io::Result<()> {
-        let mut buf = [0u8; MAX_PACKET_LEN];
-        let len = protocol::encode(&head, payload, &mut buf);
-        trace!("KMBox Net send {head:x?} {payload:?}");
-        self.socket.send(&buf[..len])?;
-
+    fn transact(&self, packet: &Packet) -> io::Result<()> {
+        self.socket.send(packet.bytes())?;
         let mut reply = [0u8; 1024];
         loop {
             let n = self.socket.recv(&mut reply)?;
-            let Some(got) = Head::parse(&reply[..n]) else {
-                warn!("ignoring {n}-byte reply from KMBox Net");
-                continue;
-            };
-            // A reply that arrives after its command timed out would otherwise be taken
-            // as the reply to the next command.
-            let behind = head.indexpts.wrapping_sub(got.indexpts);
-            if behind != 0 && behind <= u32::MAX / 2 {
-                debug!("discarding stale KMBox Net reply {got:x?}");
-                continue;
+            if let ReplyCheck::Accept = session::check_reply(&packet.head, &reply[..n]) {
+                return Ok(());
             }
-            if got.cmd != head.cmd || got.indexpts != head.indexpts {
-                // The vendor library accepts any reply; do the same but make it visible.
-                warn!("KMBox Net reply {got:x?} does not match request {head:x?}");
-            }
-            return Ok(());
         }
     }
-}
-
-fn key_code(key: KeyboardKey) -> Result<u8, KMBoxNetSendError> {
-    crate::hid::key_code(key).ok_or_else(|| {
-        KMBoxNetSendError(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{key:?} is not a key"),
-        ))
-    })
-}
-
-fn millis(duration: Duration) -> u32 {
-    duration.as_millis().try_into().unwrap_or(u32::MAX)
 }
 
 impl InputMiddlewareDeviceAction for KMBoxNet {

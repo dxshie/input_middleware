@@ -2,10 +2,14 @@
 //!
 //! Start the guest with a TCP QMP socket, e.g.
 //! `qemu-system-x86_64 ... -qmp tcp:127.0.0.1:4444,server=on,wait=off`,
-//! and connect with [`QMPConnection::new`].
+//! and connect with [`QMPConnection::new`] (blocking) or, with the `tokio` feature,
+//! [`AsyncQMPConnection::new`].
 
+#[cfg(feature = "tokio")]
+mod async_connection;
 pub mod cmd;
 pub mod errors;
+mod protocol;
 
 use std::{
     io::{self, BufReader, Write},
@@ -13,12 +17,12 @@ use std::{
     time::Duration,
 };
 
-use cmd::{
-    mouse::{QMPAxis, QMPMouseButton},
-    QMPCommand, QMPInputEvent,
-};
+#[cfg(feature = "tokio")]
+pub use async_connection::AsyncQMPConnection;
+use cmd::{mouse::QMPMouseButton, QMPCommand, QMPInputEvent};
 use errors::{QMPConnectionError, QMPSendError};
 use log::debug;
+use protocol::Reply;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -65,10 +69,12 @@ impl QMPConfig {
 /// A QMP session that has completed capabilities negotiation.
 ///
 /// Every command waits for QEMU's reply, so errors reported by QEMU
-/// (e.g. no input device attached) are returned to the caller.
+/// (e.g. no input device attached) are returned to the caller. Commands carry an id,
+/// so a reply that arrives after its command timed out is not mistaken for the next one.
 pub struct QMPConnection {
     writer: TcpStream,
     reader: BufReader<TcpStream>,
+    next_id: u64,
 }
 
 impl QMPConnection {
@@ -83,51 +89,25 @@ impl QMPConnection {
         let mut conn = Self {
             writer: stream,
             reader,
+            next_id: 0,
         };
-
-        let greeting = conn.read_message()?;
-        if greeting.get("QMP").is_none() {
-            return Err(QMPConnectionError(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("expected QMP greeting, got: {greeting}"),
-            )));
-        }
-        debug!("QMP greeting: {greeting}");
+        protocol::check_greeting(&conn.read_message()?)?;
         conn.execute(&QMPCommand::QMPCapabilities)?;
         Ok(conn)
     }
 
-    /// Send a command and wait for its reply, skipping any asynchronous events.
+    /// Send a command and wait for its reply, skipping asynchronous events.
     pub fn execute(&mut self, cmd: &QMPCommand) -> Result<(), QMPSendError> {
-        let mut buf = serde_json::to_vec(cmd).map_err(io::Error::from)?;
-        buf.push(b'\n');
-        debug!("QMP send: {}", String::from_utf8_lossy(&buf).trim_end());
-        self.writer.write_all(&buf)?;
+        self.next_id += 1;
+        let id = self.next_id;
+        let line = protocol::request_line(cmd, id)?;
+        debug!("QMP send: {}", String::from_utf8_lossy(&line).trim_end());
+        self.writer.write_all(&line)?;
         self.writer.flush()?;
-
         loop {
-            let msg = self.read_message()?;
-            if msg.get("return").is_some() {
-                return Ok(());
+            if let Reply::Done(result) = protocol::classify_reply(&self.read_message()?, id) {
+                return Ok(result?);
             }
-            if let Some(err) = msg.get("error") {
-                let class = err
-                    .get("class")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Unknown");
-                let desc = err.get("desc").and_then(Value::as_str).unwrap_or("");
-                return Err(QMPSendError(io::Error::other(format!(
-                    "QMP error {class}: {desc}"
-                ))));
-            }
-            if msg.get("event").is_some() {
-                debug!("QMP event ignored: {msg}");
-                continue;
-            }
-            return Err(QMPSendError(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unexpected QMP message: {msg}"),
-            )));
         }
     }
 
@@ -143,18 +123,11 @@ impl QMPConnection {
     }
 
     fn button(&mut self, button: QMPMouseButton, state: ButtonState) -> Result<(), QMPSendError> {
-        let down = matches!(state, ButtonState::Pressed);
-        self.send_events(vec![QMPInputEvent::button(button, down)])
+        self.send_events(protocol::button(button, state))
     }
 
     fn key(&mut self, key: KeyboardKey, down: bool) -> Result<(), QMPSendError> {
-        let code = key.as_qmp_qcode().ok_or_else(|| {
-            QMPSendError(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("{key:?} has no QEMU key code"),
-            ))
-        })?;
-        self.send_events(vec![QMPInputEvent::key(code, down)])
+        self.send_events(protocol::key(key, down)?)
     }
 }
 
@@ -166,15 +139,17 @@ fn connect(config: &QMPConfig) -> io::Result<TcpStream> {
             Err(e) => last_err = Some(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "{}:{} did not resolve to any address",
-                config.host, config.port
-            ),
-        )
-    }))
+    Err(last_err.unwrap_or_else(|| no_address(config)))
+}
+
+pub(crate) fn no_address(config: &QMPConfig) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "{}:{} did not resolve to any address",
+            config.host, config.port
+        ),
+    )
 }
 
 impl InputMiddlewareDeviceAction for QMPConnection {
@@ -210,31 +185,15 @@ impl InputMiddlewareDeviceAction for QMPConnection {
         Ok(self.button(QMPMouseButton::Middle, state)?)
     }
 
-    /// Each unit is one wheel notch. QEMU models a notch as a press of the
-    /// `wheel-up`/`wheel-down` button, so `n` notches are sent as `n` press/release
-    /// pairs in a single batch. [`MwheelState::Released`] sends nothing.
+    /// [`MwheelState::Released`] sends nothing.
     fn mouse_wheel(&mut self, state: MwheelState) -> Result<(), InputMiddlewareSendError> {
-        let amount: i32 = state.into();
-        let button = match amount {
-            0 => return Ok(()),
-            1.. => QMPMouseButton::WheelUp,
-            _ => QMPMouseButton::WheelDown,
-        };
-        let events = (0..amount.unsigned_abs())
-            .flat_map(|_| {
-                [
-                    QMPInputEvent::button(button, true),
-                    QMPInputEvent::button(button, false),
-                ]
-            })
-            .collect();
-        Ok(self.send_events(events)?)
+        match protocol::wheel(state) {
+            Some(events) => Ok(self.send_events(events)?),
+            None => Ok(()),
+        }
     }
 
     fn mouse_move(&mut self, pos: [i32; 2]) -> Result<(), InputMiddlewareSendError> {
-        Ok(self.send_events(vec![
-            QMPInputEvent::rel(QMPAxis::X, pos[0]),
-            QMPInputEvent::rel(QMPAxis::Y, pos[1]),
-        ])?)
+        Ok(self.send_events(protocol::mouse_move(pos))?)
     }
 }

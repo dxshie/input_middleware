@@ -17,7 +17,8 @@ syscall = ["enigo"]
 # Native Wayland input (virtual keyboard/pointer protocols, e.g. wlroots, Hyprland). Needs libxkbcommon.
 syscall_wayland = ["syscall", "enigo/wayland"]
 qmp = ["dep:serde_json"]
-qmp_tokio = ["dep:tokio", "dep:serde_json"]
+# Non-blocking QMP and KMBox Net for tokio, see `async_device`.
+tokio = ["dep:tokio"]
 
 [dependencies]
 rand = { version = "0.8", optional = true }
@@ -27,7 +28,7 @@ thiserror = { version = "1" }
 enigo = { version = "0.6.1", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", optional = true }
-tokio = { version = "1.4", features = ["full"], optional = true }
+tokio = { version = "1.4", features = ["net", "time", "io-util"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1.4", features = ["full"] }

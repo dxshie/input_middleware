@@ -41,6 +41,8 @@ use devices::syscall::{SysCall, SysCallConfig};
 use errors::{InputMiddlewareConnectionError, InputMiddlewareSendError};
 use keyboardkeys::KeyboardKey;
 
+#[cfg(all(feature = "tokio", any(feature = "qmp", feature = "kmbox_net")))]
+pub mod async_device;
 pub mod button_state;
 pub mod devices;
 pub mod errors;
@@ -58,6 +60,22 @@ pub enum InputDevice {
     SysCall(SysCallConfig),
     #[cfg(feature = "qmp")]
     QMP(QMPConfig),
+}
+
+impl InputDevice {
+    /// Human-readable device name, e.g. for error messages.
+    pub fn name(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "kmbox_net")]
+            Self::KMBoxNet(_) => "KMBox Net",
+            #[cfg(feature = "kmbox_a")]
+            Self::KMBoxA(_) => "KMBox A",
+            #[cfg(feature = "syscall")]
+            Self::SysCall(_) => "SysCall (enigo)",
+            #[cfg(feature = "qmp")]
+            Self::QMP(_) => "QMP",
+        }
+    }
 }
 
 /// InputMiddleware is the main struct that is used to create a new input device.

@@ -439,3 +439,171 @@ fn works_through_input_middleware() {
         .unwrap();
     assert_eq!(mock.next().mouse(), (0x0C, 1, 1, 0));
 }
+
+#[cfg(feature = "tokio")]
+mod async_tests {
+    use super::*;
+    use input_middleware::{
+        async_device::{AsyncInputDevice, AsyncInputMiddleware, AsyncInputMiddlewareDeviceAction},
+        devices::kmbox_net::AsyncKMBoxNet,
+    };
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    };
+
+    async fn connect(mock: &MockBox) -> AsyncKMBoxNet {
+        let km = AsyncKMBoxNet::new(mock.config()).await.unwrap();
+        assert_eq!(mock.next().cmd(), CONNECT);
+        km
+    }
+
+    #[tokio::test]
+    async fn sends_same_packets_as_blocking_client() {
+        let mock = MockBox::start(echo);
+        let mut km = connect(&mock).await;
+
+        km.mouse_left_click(ButtonState::Pressed).await.unwrap();
+        let p = mock.next();
+        assert_eq!(
+            (p.index(), p.cmd(), p.mouse()),
+            (1, MOUSE_LEFT, (0x01, 0, 0, 0))
+        );
+        km.mouse_move([4, -2]).await.unwrap();
+        assert_eq!(mock.next().mouse(), (0x01, 4, -2, 0));
+        km.mouse_side1_click(ButtonState::Pressed).await.unwrap();
+        let p = mock.next();
+        assert_eq!((p.cmd(), p.mouse().0), (MOUSE_RIGHT, 0x09));
+        km.mouse_wheel(MwheelState::Down(2)).await.unwrap();
+        assert_eq!(mock.next().mouse(), (0x09, 0, 0, -2));
+        km.keyboard_keydown(KeyboardKey::KEY_LEFTSHIFT)
+            .await
+            .unwrap();
+        km.keyboard_keydown(KeyboardKey::KEY_A).await.unwrap();
+        mock.next();
+        let mut keys = [0u8; 10];
+        keys[0] = 0x04;
+        assert_eq!(mock.next().keyboard(), (0x02, keys));
+
+        km.mouse_move_auto([10, 0], Duration::from_millis(120))
+            .await
+            .unwrap();
+        let p = mock.next();
+        assert_eq!((p.cmd(), p.rand()), (MOUSE_AUTOMOVE, 120));
+        km.mask_mouse(mouse_mask::WHEEL).await.unwrap();
+        let p = mock.next();
+        assert_eq!((p.cmd(), p.rand()), (MASK_MOUSE, 0x80));
+    }
+
+    #[tokio::test]
+    async fn opens_through_async_input_middleware() {
+        let mock = MockBox::start(echo);
+        let mut device = AsyncInputMiddleware::new(InputDevice::KMBoxNet(mock.config()))
+            .await
+            .unwrap();
+        assert!(matches!(device, AsyncInputDevice::KMBoxNet(_)));
+        mock.next();
+        tokio::spawn(async move { device.mouse_move([1, 1]).await })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mock.next().mouse(), (0, 1, 1, 0));
+    }
+
+    /// On a single-threaded runtime, other tasks keep running while a command waits.
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_for_a_reply_does_not_block_the_runtime() {
+        fn slow(p: &Packet) -> Vec<(Duration, Vec<u8>)> {
+            let delay = if p.cmd() == CONNECT { 0 } else { 200 };
+            vec![(Duration::from_millis(delay), p.0[..16].to_vec())]
+        }
+        let mock = MockBox::start(slow);
+        let mut km = connect(&mock).await;
+
+        let ticks = Arc::new(AtomicU32::new(0));
+        let ticker = {
+            let ticks = ticks.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        km.mouse_move([1, 1]).await.unwrap();
+        ticker.abort();
+        let ticks = ticks.load(Ordering::Relaxed);
+        assert!(
+            ticks >= 10,
+            "runtime was blocked: only {ticks} ticks in ~200ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_reply_is_not_taken_for_the_next() {
+        // Reply to command 1 comes after it was cancelled; command 2's reply comes later.
+        fn late(p: &Packet) -> Vec<(Duration, Vec<u8>)> {
+            let delay = match p.index() {
+                1 => 300,
+                2 => 150,
+                _ => 0,
+            };
+            vec![(Duration::from_millis(delay), p.0[..16].to_vec())]
+        }
+        let mock = MockBox::start(late);
+        let mut km = connect(&mock).await;
+
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(50), km.mouse_move([1, 0])).await;
+        assert!(cancelled.is_err(), "call should have been cancelled");
+
+        let start = Instant::now();
+        km.mouse_move([2, 0]).await.unwrap();
+        // Reply 1 arrives ~250ms in, reply 2 ~400ms in.
+        assert!(
+            start.elapsed() >= Duration::from_millis(330),
+            "returned on the stale reply after {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn monitor_reports_arrive() {
+        let mock = MockBox::start(echo);
+        let mut km = connect(&mock).await;
+        let port = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let monitor = km.monitor(port).await.unwrap();
+        assert_eq!(mock.next().cmd(), MONITOR);
+
+        let mut report = [0u8; 20];
+        report[1] = 0x02;
+        UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .send_to(&report, ("127.0.0.1", port))
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), monitor.recv())
+            .await
+            .expect("report")
+            .unwrap();
+        assert!(got.mouse.right());
+    }
+
+    #[tokio::test]
+    async fn silent_box_times_out() {
+        fn silent(_: &Packet) -> Vec<(Duration, Vec<u8>)> {
+            vec![]
+        }
+        let mock = MockBox::start(silent);
+        let start = Instant::now();
+        let err = AsyncKMBoxNet::new(mock.config().set_timeout(Duration::from_millis(200)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0.kind(), ErrorKind::TimedOut);
+        assert!(err.to_string().contains("uuid"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+}

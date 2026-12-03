@@ -19,11 +19,42 @@ use serde_json::{json, Value};
 const GREETING: &str = r#"{"QMP": {"version": {"qemu": {"micro": 0, "minor": 2, "major": 9}, "package": ""}, "capabilities": ["oob"]}}"#;
 const OK: &str = r#"{"return": {}}"#;
 
-/// What the mock replies to a command received after negotiation.
+/// What the mock replies to a command received after negotiation (the command still has
+/// its `id`). A reply `"#sleep <ms>"` makes the mock pause instead of sending.
 type Responder = fn(&Value) -> Vec<String>;
+
+/// Command 2 (the first after negotiation) gets a late *error*; command 3 gets OK. A client
+/// that matches replies by id ignores the late error, one that doesn't would return it.
+fn late_error_then_ok(cmd: &Value) -> Vec<String> {
+    match cmd["id"].as_u64() {
+        Some(2) => vec![
+            "#sleep 500".into(),
+            r#"{"error": {"class": "GenericError", "desc": "late reply"}}"#.into(),
+        ],
+        _ => vec![OK.into()],
+    }
+}
 
 fn reply_ok(_: &Value) -> Vec<String> {
     vec![OK.into()]
+}
+
+/// Add `"id"` to a `return`/`error` reply that has none, keeping pretty-printing.
+fn with_id(reply: &str, id: Option<&Value>) -> String {
+    let (Some(id), Ok(Value::Object(mut msg))) = (id, serde_json::from_str::<Value>(reply)) else {
+        return reply.to_string();
+    };
+    if msg.contains_key("id") || !(msg.contains_key("return") || msg.contains_key("error")) {
+        return reply.to_string();
+    }
+    msg.insert("id".into(), id.clone());
+    if reply.contains('\n') {
+        serde_json::to_string_pretty(&msg)
+            .unwrap()
+            .replace('\n', "\r\n")
+    } else {
+        serde_json::to_string(&msg).unwrap()
+    }
 }
 
 /// A minimal QMP server: sends the greeting, enforces `qmp_capabilities` first like QEMU,
@@ -53,7 +84,7 @@ impl MockQmp {
             let mut negotiated = false;
             for line in BufReader::new(stream).lines() {
                 let Ok(line) = line else { break };
-                let cmd: Value = serde_json::from_str(&line).expect("client sent invalid JSON");
+                let mut cmd: Value = serde_json::from_str(&line).expect("client sent invalid JSON");
                 let replies = match (negotiated, cmd["execute"].as_str()) {
                     (false, Some("qmp_capabilities")) => {
                         negotiated = true;
@@ -62,11 +93,17 @@ impl MockQmp {
                     (false, _) => vec![r#"{"error": {"class": "CommandNotFound", "desc": "Expecting capabilities negotiation with 'qmp_capabilities'"}}"#.into()],
                     (true, _) => respond(&cmd),
                 };
+                // Like QEMU, echo the request id in replies (unless the responder set one).
+                let id = cmd.as_object_mut().and_then(|c| c.remove("id"));
                 if tx.send(cmd).is_err() {
                     break;
                 }
                 for reply in replies {
-                    send(&reply);
+                    if let Some(ms) = reply.strip_prefix("#sleep ") {
+                        thread::sleep(Duration::from_millis(ms.parse().unwrap()));
+                        continue;
+                    }
+                    send(&with_id(&reply, id.as_ref()));
                 }
             }
         });
@@ -339,4 +376,147 @@ fn works_through_input_middleware() {
         .join()
         .unwrap();
     assert_eq!(mock.next_events(), json!([btn("left", true)]));
+}
+
+#[test]
+fn late_reply_to_timed_out_command_is_ignored() {
+    let mock = MockQmp::start(late_error_then_ok);
+    let mut qmp =
+        QMPConnection::new(mock.config().set_timeout(Duration::from_millis(300))).unwrap();
+    mock.next();
+
+    // Times out; its (error) reply arrives while the next command is in flight.
+    assert!(qmp.mouse_move([1, 0]).is_err());
+    qmp.mouse_move([2, 0])
+        .expect("late error reply must not be taken for this command");
+    mock.next();
+    mock.next();
+}
+
+#[cfg(feature = "tokio")]
+mod async_tests {
+    use super::*;
+    use input_middleware::{
+        async_device::{AsyncInputDevice, AsyncInputMiddleware, AsyncInputMiddlewareDeviceAction},
+        devices::qmp::AsyncQMPConnection,
+    };
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    };
+
+    async fn connect(mock: &MockQmp) -> AsyncQMPConnection {
+        let conn = AsyncQMPConnection::new(mock.config()).await.unwrap();
+        assert_eq!(mock.next(), json!({ "execute": "qmp_capabilities" }));
+        conn
+    }
+
+    #[tokio::test]
+    async fn negotiates_and_sends_events() {
+        let mock = MockQmp::start(reply_ok);
+        let mut qmp = connect(&mock).await;
+
+        qmp.mouse_move([5, -7]).await.unwrap();
+        assert_eq!(
+            mock.next(),
+            json!({
+                "execute": "input-send-event",
+                "arguments": { "events": [
+                    { "type": "rel", "data": { "axis": "x", "value": 5 } },
+                    { "type": "rel", "data": { "axis": "y", "value": -7 } },
+                ] }
+            })
+        );
+        qmp.keyboard_keydown(KeyboardKey::KEY_A).await.unwrap();
+        assert_eq!(mock.next_events(), json!([key("a", true)]));
+        qmp.mouse_side2_click(ButtonState::Pressed).await.unwrap();
+        assert_eq!(mock.next_events(), json!([btn("extra", true)]));
+        qmp.mouse_wheel(MwheelState::Down(1)).await.unwrap();
+        assert_eq!(
+            mock.next_events(),
+            json!([btn("wheel-down", true), btn("wheel-down", false)])
+        );
+    }
+
+    #[tokio::test]
+    async fn opens_through_async_input_middleware() {
+        let mock = MockQmp::start(reply_ok);
+        let mut device = AsyncInputMiddleware::new(InputDevice::QMP(mock.config()))
+            .await
+            .unwrap();
+        assert!(matches!(device, AsyncInputDevice::QMP(_)));
+        mock.next();
+
+        // Futures are Send: the device can be driven from a spawned task.
+        tokio::spawn(async move { device.mouse_left_click(ButtonState::Pressed).await })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mock.next_events(), json!([btn("left", true)]));
+    }
+
+    #[tokio::test]
+    async fn error_reply_is_returned() {
+        fn reply_error(_: &Value) -> Vec<String> {
+            vec![r#"{"error": {"class": "GenericError", "desc": "No input device"}}"#.into()]
+        }
+        let mock = MockQmp::start(reply_error);
+        let mut qmp = connect(&mock).await;
+        let err = qmp.mouse_move([1, 1]).await.unwrap_err();
+        assert!(err.to_string().contains("No input device"), "{err}");
+    }
+
+    /// On a single-threaded runtime, other tasks keep running while a command waits.
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_for_a_reply_does_not_block_the_runtime() {
+        fn slow(_: &Value) -> Vec<String> {
+            vec!["#sleep 200".into(), OK.into()]
+        }
+        let mock = MockQmp::start(slow);
+        let mut qmp = connect(&mock).await;
+
+        let ticks = Arc::new(AtomicU32::new(0));
+        let ticker = {
+            let ticks = ticks.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ticks.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        qmp.mouse_move([1, 1]).await.unwrap();
+        ticker.abort();
+        let ticks = ticks.load(Ordering::Relaxed);
+        assert!(
+            ticks >= 10,
+            "runtime was blocked: only {ticks} ticks in ~200ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_leaves_connection_usable() {
+        let mock = MockQmp::start(late_error_then_ok);
+        let mut qmp = connect(&mock).await;
+
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(50), qmp.mouse_move([1, 0])).await;
+        assert!(cancelled.is_err(), "call should have been cancelled");
+        qmp.mouse_move([2, 0])
+            .await
+            .expect("late error reply must not be taken for this command");
+    }
+
+    #[tokio::test]
+    async fn silent_server_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = thread::spawn(move || listener.accept().map(|(s, _)| s));
+
+        let start = Instant::now();
+        let config = QMPConfig::new("127.0.0.1", port).set_timeout(Duration::from_millis(200));
+        let err = AsyncQMPConnection::new(config).await.unwrap_err();
+        assert_eq!(err.0.kind(), std::io::ErrorKind::TimedOut, "{err:?}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 }

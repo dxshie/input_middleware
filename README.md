@@ -134,13 +134,42 @@ fn main() {
 }
 ```
 
+## Async (tokio)
+
+Enable the `tokio` feature for non-blocking QMP and KMBox Net. Devices built on blocking
+OS/USB APIs (SysCall, KMBox A) are rejected with `Unsupported`, which hands the config back
+so you can run them on a dedicated thread with the blocking API:
+
+```rust
+use input_middleware::async_device::{
+    AsyncInputMiddleware, AsyncInputMiddlewareConnectionError, AsyncInputMiddlewareDeviceAction,
+};
+use input_middleware::{InputDevice, InputMiddleware};
+
+async fn run(device: InputDevice) {
+    match AsyncInputMiddleware::new(device).await {
+        Ok(mut device) => device.mouse_move([5, 0]).await.unwrap(),
+        Err(AsyncInputMiddlewareConnectionError::Unsupported(device)) => {
+            std::thread::spawn(move || {
+                let mut device = InputMiddleware::new(device).unwrap();
+                device.mouse_move([5, 0]).unwrap();
+            });
+        }
+        Err(e) => eprintln!("connection failed: {e}"),
+    }
+}
+```
+
+Every wait is bounded by the device's timeout, and cancelling a call (e.g. with
+`tokio::time::timeout`) leaves the connection usable.
+
 # Development
 
 `nix develop` provides the Rust toolchain (and libxkbcommon for `syscall_wayland`).
 
 ```sh
 nix develop
-cargo test                                   # no hardware needed (KMBox and QMP use mock devices)
+cargo test --all-features                    # no hardware needed (KMBox and QMP use mock devices)
 cargo test --test syscall -- --ignored       # injects input into your desktop session
 ```
 
@@ -149,5 +178,5 @@ Tests against a real KMBox (they send input to the machine it is plugged into):
 ```sh
 KMBOX_UUID=4E5C5A9B KMBOX_IP=192.168.2.188 KMBOX_PORT=16824 \
     cargo test --test kmbox_net_hw -- --ignored --test-threads=1
-KMBOXA_VID=1A86 KMBOXA_PID=FE00 cargo test --test kmbox_a -- --ignored --test-threads=1
+KMBOXA_VID=<vid> KMBOXA_PID=<pid> cargo test --test kmbox_a -- --ignored --test-threads=1
 ```
