@@ -57,3 +57,33 @@ fn main() {
     }
 }
 ```
+
+## QEMU (QMP)
+
+Start the guest with a QMP socket, e.g. `-qmp tcp:127.0.0.1:4444,server=on,wait=off`.
+
+```rust
+use input_middleware::devices::qmp::QMPConfig;
+use input_middleware::keyboardkeys::KeyboardKey;
+use input_middleware::{InputDevice, InputMiddleware};
+
+fn main() {
+    let config = QMPConfig::new("127.0.0.1", 4444);
+    let mut qmp = InputMiddleware::new(InputDevice::QMP(config)).expect("QMP connection");
+    qmp.mouse_move([10, -5]).unwrap();
+    qmp.keyboard_keydown(KeyboardKey::KEY_A).unwrap();
+    qmp.keyboard_keyup(KeyboardKey::KEY_A).unwrap();
+}
+```
+
+# Development
+
+`nix develop` provides the Rust toolchain and the native libraries `enigo` needs (libxdo, X11).
+
+```sh
+nix develop
+cargo test --lib --test qmp --test syscall   # no hardware needed
+cargo test --test syscall -- --ignored       # injects input into your desktop session
+```
+
+The `kmbox_net` and `middleware` tests need a real device and `KMBOX_UUID` set at compile time.
