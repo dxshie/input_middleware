@@ -14,19 +14,17 @@
 //! - ... open a issue if you want more support or create a PR
 //!
 //! # Example
-//! ```rust
-//!
+//! ```no_run
 //! use input_middleware::devices::kmbox_net::{KMBoxNet, KMBoxNetConfig};
-//! use input_middleware::{InputDevice, InputMiddleware, InputMiddlewareDeviceAction};
-//!    
-//! let config = KMBoxNetConfig::default_with_uuid(env!("KMBOX_UUID"));
-//! let km = KMBoxNet::new(config);
-//! match km {
-//!   Ok(mut km) => {
-//!     km.mouse_move([1, 1]);
-//!     // ...
-//!   }
-//!   Err(_) => println!("Failed to connect to KMBox Net"),
+//!
+//! // The IP, port and UUID are shown on the box's display.
+//! let config = KMBoxNetConfig::new("192.168.2.188", 16824, "4E5C5A9B");
+//! match KMBoxNet::new(config) {
+//!     Ok(mut km) => {
+//!         km.mouse_move([1, 1]).unwrap();
+//!         // ...
+//!     }
+//!     Err(e) => println!("Failed to connect to KMBox Net: {e}"),
 //! }
 //! ```
 

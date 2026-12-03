@@ -26,8 +26,7 @@ use input_middleware::devices::kmbox_net::KMBoxNetConfig;
 use input_middleware::{InputDevice, InputMiddleware};
 
 fn main() {
-    let uuid = env!("KMBOX_UUID");
-    let config = KMBoxNetConfig::default_with_uuid(uuid);
+    let config = KMBoxNetConfig::new("192.168.2.188", 16824, "4E5C5A9B");
     let input_device = InputMiddleware::new(InputDevice::KMBoxNet(config));
     match input_device {
         Ok(mut input_device) => {
@@ -40,23 +39,43 @@ fn main() {
 }
 ```
 
-## Direct device usage
+## Direct device usage (KMBox Net)
+
+The IP, port and UUID are shown on the box's display.
 
 ```rust
+use std::time::Duration;
+
+use input_middleware::button_state::ButtonState;
 use input_middleware::devices::kmbox_net::{KMBoxNet, KMBoxNetConfig};
+use input_middleware::keyboardkeys::KeyboardKey;
 
 fn main() {
-    let uuid = env!("KMBOX_UUID");
-    let config = KMBoxNetConfig::default_with_uuid(uuid);
-    let km = KMBoxNet::new(config);
-    match km {
-        Ok(mut km) => {
-            km.mouse_move([1, 1]);
-        }
-        Err(_) => println!("Failed to connect to KMBox Net"),
-    }
+    let config = KMBoxNetConfig::new("192.168.2.188", 16824, "4E5C5A9B");
+    let mut km = KMBoxNet::new(config).expect("connect to KMBox Net");
+
+    // Held buttons and keys stay held across commands, e.g. drag with the left button.
+    km.mouse_left_click(ButtonState::Pressed).unwrap();
+    km.mouse_move([50, 0]).unwrap();
+    km.mouse_left_click(ButtonState::Released).unwrap();
+
+    // Let the box move like a human over ~200ms.
+    km.mouse_move_auto([-50, 0], Duration::from_millis(200)).unwrap();
+
+    km.keyboard_keydown(KeyboardKey::KEY_LEFTSHIFT).unwrap();
+    km.keyboard_keydown(KeyboardKey::KEY_A).unwrap();
+    km.keyboard_keyup(KeyboardKey::KEY_A).unwrap();
+    km.keyboard_keyup(KeyboardKey::KEY_LEFTSHIFT).unwrap();
+
+    // Read the physical mouse/keyboard plugged into the box.
+    let monitor = km.monitor(16900).unwrap();
+    let report = monitor.recv().unwrap();
+    println!("physical left button held: {}", report.mouse.left());
 }
 ```
+
+Also available: `mouse_move_bezier`, `mask_mouse` / `mask_keyboard_key` / `unmask_all`
+(make the box ignore physical input), `reboot`.
 
 ## QEMU (QMP)
 
@@ -101,12 +120,17 @@ fn main() {
 
 # Development
 
-`nix develop` provides the Rust toolchain and the native libraries `enigo` needs (libxdo, X11).
+`nix develop` provides the Rust toolchain (and libxkbcommon for `syscall_wayland`).
 
 ```sh
 nix develop
-cargo test --lib --test qmp --test syscall   # no hardware needed
+cargo test                                   # no hardware needed (KMBox and QMP use mock devices)
 cargo test --test syscall -- --ignored       # injects input into your desktop session
 ```
 
-The `kmbox_net` and `middleware` tests need a real device and `KMBOX_UUID` set at compile time.
+Tests against a real KMBox Net (they send input to the machine it is plugged into):
+
+```sh
+KMBOX_UUID=4E5C5A9B KMBOX_IP=192.168.2.188 KMBOX_PORT=16824 \
+    cargo test --test kmbox_net_hw -- --ignored --test-threads=1
+```

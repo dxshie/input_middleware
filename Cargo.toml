@@ -10,7 +10,7 @@ edition = "2021"
 [features]
 default = ["all"]
 all = ["kmbox_net", "syscall", "qmp"]
-kmbox_net = ["socket2", "rand"]
+kmbox_net = ["dep:rand"]
 syscall = ["enigo"]
 # Native Wayland input (virtual keyboard/pointer protocols, e.g. wlroots, Hyprland). Needs libxkbcommon.
 syscall_wayland = ["syscall", "enigo/wayland"]
@@ -18,7 +18,6 @@ qmp = ["dep:serde_json"]
 qmp_tokio = ["dep:tokio", "dep:serde_json"]
 
 [dependencies]
-socket2 = { version = "0.5.6", optional = true }
 rand = { version = "0.8", optional = true }
 log = "0.4"
 thiserror = { version = "1" }
