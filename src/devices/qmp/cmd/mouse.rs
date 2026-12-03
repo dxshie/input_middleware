@@ -1,40 +1,51 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-#[derive(Default, Debug, Clone, Copy, Deserialize, Serialize)]
-pub enum QMPInputSendMouseType {
-    #[default]
-    Rel,
-    Abs,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
-pub enum QMPInputSendAxis {
+/// `InputAxis` from the QMP schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QMPAxis {
     X,
     Y,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
-pub struct QMPInputSendMouseEvent {
-    #[serde(rename(serialize = "type"))]
-    pub send_type: QMPInputSendMouseType,
-    pub data: QMPInputSendMouseMoveData,
+/// `InputButton` from the QMP schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QMPMouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+    /// Back / side button (often "mouse 4").
+    Side,
+    /// Forward / extra button (often "mouse 5").
+    Extra,
+    WheelLeft,
+    WheelRight,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
-pub struct QMPInputSendMouseMoveData {
-    axis: QMPInputSendAxis,
-    value: i32,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl QMPInputSendMouseMoveData {
-    pub fn new(axis: QMPInputSendAxis, value: i32) -> Self {
-        Self { axis, value }
-    }
-
-    pub fn from_slice(data: &[i32; 2]) -> [Self; 2] {
-        [
-            Self::new(QMPInputSendAxis::X, data[0]),
-            Self::new(QMPInputSendAxis::Y, data[1]),
-        ]
+    #[test]
+    fn names_match_qmp_schema() {
+        let cases = [
+            (QMPMouseButton::Left, "left"),
+            (QMPMouseButton::Middle, "middle"),
+            (QMPMouseButton::Right, "right"),
+            (QMPMouseButton::WheelUp, "wheel-up"),
+            (QMPMouseButton::WheelDown, "wheel-down"),
+            (QMPMouseButton::Side, "side"),
+            (QMPMouseButton::Extra, "extra"),
+            (QMPMouseButton::WheelLeft, "wheel-left"),
+            (QMPMouseButton::WheelRight, "wheel-right"),
+        ];
+        for (button, name) in cases {
+            assert_eq!(serde_json::to_value(button).unwrap(), name);
+        }
+        assert_eq!(serde_json::to_value(QMPAxis::X).unwrap(), "x");
+        assert_eq!(serde_json::to_value(QMPAxis::Y).unwrap(), "y");
     }
 }

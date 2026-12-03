@@ -15,3 +15,9 @@ impl From<QMPSendError> for InputMiddlewareSendError {
         Self(e.0)
     }
 }
+
+impl From<QMPSendError> for QMPConnectionError {
+    fn from(e: QMPSendError) -> Self {
+        Self(e.0)
+    }
+}
