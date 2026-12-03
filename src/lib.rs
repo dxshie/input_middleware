@@ -9,8 +9,9 @@
 //!
 //! - ✅ Enigo (SysCall) [windows, linux]
 //! - ✅ QMP Qemu (TCP Stream)
-//! - ✅ KMBox_Net (SOCKET)
-//! - ❌ KMBox_B (COM) (i don't own that one feel free to do a PR)
+//! - ✅ KMBox_Net (UDP)
+//! - ✅ KMBox_A (USB HID)
+//! - ❌ KMBox_B (COM)
 //! - ... open a issue if you want more support or create a PR
 //!
 //! # Example
@@ -29,6 +30,8 @@
 //! ```
 
 use button_state::{ButtonState, MwheelState};
+#[cfg(feature = "kmbox_a")]
+use devices::kmbox_a::{KMBoxA, KMBoxAConfig};
 #[cfg(feature = "kmbox_net")]
 use devices::kmbox_net::{KMBoxNet, KMBoxNetConfig};
 #[cfg(feature = "qmp")]
@@ -41,12 +44,16 @@ use keyboardkeys::KeyboardKey;
 pub mod button_state;
 pub mod devices;
 pub mod errors;
+#[cfg(any(feature = "kmbox_net", feature = "kmbox_a"))]
+mod hid;
 pub mod keyboardkeys;
 
 #[derive(Debug, Clone)]
 pub enum InputDevice {
     #[cfg(feature = "kmbox_net")]
     KMBoxNet(KMBoxNetConfig),
+    #[cfg(feature = "kmbox_a")]
+    KMBoxA(KMBoxAConfig),
     #[cfg(feature = "syscall")]
     SysCall(SysCallConfig),
     #[cfg(feature = "qmp")]
@@ -65,6 +72,11 @@ impl InputMiddleware {
             InputDevice::KMBoxNet(config) => {
                 let km = KMBoxNet::new(config.clone())
                     .map_err(|e| InputMiddlewareConnectionError(e.0))?;
+                Ok(Box::new(km))
+            }
+            #[cfg(feature = "kmbox_a")]
+            InputDevice::KMBoxA(config) => {
+                let km = KMBoxA::new(config).map_err(|e| InputMiddlewareConnectionError(e.0))?;
                 Ok(Box::new(km))
             }
             #[cfg(feature = "syscall")]

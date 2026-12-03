@@ -13,8 +13,9 @@ input_middleware = { git = "https://github.com/dxshie/input_middleware" }
 
 - ✅ Enigo (SysCall) [windows, linux (X11; Wayland with `syscall_wayland`)]
 - ✅ QMP Qemu (TCP Stream)
-- ✅ KMBox_Net (SOCKET)
-- ❌ KMBox_B (COM) (i don't own that one feel free to do a PR)
+- ✅ KMBox_Net (UDP)
+- ✅ KMBox_A (USB HID)
+- ❌ KMBox_B (COM)
 - ... open a issue if you want more support or create a PR
 
 # Example
@@ -77,6 +78,21 @@ fn main() {
 Also available: `mouse_move_bezier`, `mask_mouse` / `mask_keyboard_key` / `unmask_all`
 (make the box ignore physical input), `reboot`.
 
+## KMBox A (USB HID)
+
+The VID and PID are shown on the box's display (`1A86`/`FE00` below are placeholders). On Linux your user needs write access to
+the box's `/dev/hidraw*` node, e.g. via a udev rule:
+`KERNEL=="hidraw*", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="fe00", TAG+="uaccess"`.
+
+```rust
+use input_middleware::devices::kmbox_a::{KMBoxA, KMBoxAConfig};
+
+fn main() {
+    let mut km = KMBoxA::new(KMBoxAConfig::new(0x1A86, 0xFE00)).expect("open KMBox A");
+    km.mouse_move([10, -5]).unwrap();
+}
+```
+
 ## QEMU (QMP)
 
 Start the guest with a QMP socket, e.g. `-qmp tcp:127.0.0.1:4444,server=on,wait=off`.
@@ -128,9 +144,10 @@ cargo test                                   # no hardware needed (KMBox and QMP
 cargo test --test syscall -- --ignored       # injects input into your desktop session
 ```
 
-Tests against a real KMBox Net (they send input to the machine it is plugged into):
+Tests against a real KMBox (they send input to the machine it is plugged into):
 
 ```sh
 KMBOX_UUID=4E5C5A9B KMBOX_IP=192.168.2.188 KMBOX_PORT=16824 \
     cargo test --test kmbox_net_hw -- --ignored --test-threads=1
+KMBOXA_VID=1A86 KMBOXA_PID=FE00 cargo test --test kmbox_a -- --ignored --test-threads=1
 ```

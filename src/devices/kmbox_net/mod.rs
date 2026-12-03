@@ -420,14 +420,12 @@ impl KMBoxNet {
 }
 
 fn key_code(key: KeyboardKey) -> Result<u8, KMBoxNetSendError> {
-    match key.as_kmbox_net_u8() {
-        // HID usages 0..=3 are "no key" and error states, not keys.
-        0..=3 => Err(KMBoxNetSendError(io::Error::new(
+    crate::hid::key_code(key).ok_or_else(|| {
+        KMBoxNetSendError(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{key:?} is not a key"),
-        ))),
-        hid => Ok(hid),
-    }
+        ))
+    })
 }
 
 fn millis(duration: Duration) -> u32 {

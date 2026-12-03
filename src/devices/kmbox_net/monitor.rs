@@ -1,6 +1,7 @@
 use std::{io, net::UdpSocket, time::Duration};
 
-use super::protocol::{button, modifier_bit};
+use super::protocol::button;
+use crate::hid::modifier_bit;
 use crate::keyboardkeys::KeyboardKey;
 
 /// Receives the state of the physical mouse and keyboard plugged into the box.
@@ -109,7 +110,7 @@ impl MonitorMouse {
 
 impl MonitorKeyboard {
     pub fn is_pressed(&self, key: KeyboardKey) -> bool {
-        let hid = key.as_kmbox_net_u8();
+        let hid = key.hid_usage();
         match modifier_bit(hid) {
             Some(bit) => self.modifiers & bit != 0,
             None => hid != 0 && self.keys.contains(&hid),
