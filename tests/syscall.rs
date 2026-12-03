@@ -13,7 +13,7 @@ use input_middleware::{
 fn syscall_smoke() {
     fn assert_send_sync<T: Send + Sync + ?Sized>(_: &T) {}
 
-    let mut device = InputMiddleware::new(InputDevice::SysCall(SysCallConfig))
+    let mut device = InputMiddleware::new(InputDevice::SysCall(SysCallConfig::default()))
         .expect("connect to the display server");
     assert_send_sync(&device);
 
@@ -27,9 +27,16 @@ fn syscall_smoke() {
 #[test]
 fn unsupported_key_is_an_error() {
     // Constructing a device needs a display; skip quietly on headless machines.
-    let Ok(mut device) = InputMiddleware::new(InputDevice::SysCall(SysCallConfig)) else {
+    let Ok(mut device) = InputMiddleware::new(InputDevice::SysCall(SysCallConfig::default()))
+    else {
         return;
     };
     let err = device.keyboard_keydown(KeyboardKey::KEY_NONE).unwrap_err();
     assert_eq!(err.0.kind(), std::io::ErrorKind::Unsupported);
+}
+
+#[test]
+fn syscall_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<input_middleware::devices::syscall::SysCall>();
 }

@@ -18,17 +18,8 @@
       devShells = forAllSystems (
         pkgs:
         let
-          # enigo (syscall feature) links against libxdo and talks to X11 on Linux.
-          nativeLibs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (
-            with pkgs;
-            [
-              xdotool
-              libx11
-              libxtst
-              libxi
-              libxkbcommon
-            ]
-          );
+          # enigo's X11 backend is pure Rust; the `syscall_wayland` feature links libxkbcommon.
+          nativeLibs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.libxkbcommon ];
         in
         {
           default = pkgs.mkShell {
@@ -38,7 +29,6 @@
               clippy
               rustfmt
               rust-analyzer
-              pkg-config
             ];
             buildInputs = nativeLibs;
 

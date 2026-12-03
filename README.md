@@ -11,7 +11,7 @@ input_middleware = { git = "https://github.com/dxshie/input_middleware" }
 
 # Supported Devices
 
-- ✅ Enigo (SysCall) [windows, linux]
+- ✅ Enigo (SysCall) [windows, linux (X11; Wayland with `syscall_wayland`)]
 - ✅ QMP Qemu (TCP Stream)
 - ✅ KMBox_Net (SOCKET)
 - ❌ KMBox_B (COM) (i don't own that one feel free to do a PR)
@@ -73,6 +73,29 @@ fn main() {
     qmp.mouse_move([10, -5]).unwrap();
     qmp.keyboard_keydown(KeyboardKey::KEY_A).unwrap();
     qmp.keyboard_keyup(KeyboardKey::KEY_A).unwrap();
+}
+```
+
+## OS input (SysCall / enigo)
+
+Uses X11 on Linux and SendInput on Windows. On a Wayland session (wlroots, Hyprland, ...) enable
+`syscall_wayland` to send input through the compositor instead; it falls back to X11 when no
+Wayland compositor is reachable. Only one backend is ever connected, so XWayland apps never get
+events twice.
+
+```toml
+input_middleware = { git = "https://github.com/dxshie/input_middleware", features = ["syscall_wayland"] }
+```
+
+```rust
+use input_middleware::devices::syscall::SysCallConfig;
+use input_middleware::{InputDevice, InputMiddleware};
+
+fn main() {
+    // `SysCallConfig::new(settings)` takes full enigo `Settings` if you need them.
+    let mut input = InputMiddleware::new(InputDevice::SysCall(SysCallConfig::default()))
+        .expect("display server connection");
+    input.mouse_move([10, 0]).unwrap();
 }
 ```
 
