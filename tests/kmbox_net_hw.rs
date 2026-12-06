@@ -49,9 +49,11 @@ fn click(
 #[ignore = "needs a KMBox Net"]
 #[serial]
 fn mouse_move() {
+    // Large and slow enough to see on the target machine.
     let mut km = connect();
-    km.mouse_move([20, 20]).unwrap();
-    km.mouse_move([-20, -20]).unwrap();
+    km.mouse_move([200, 200]).unwrap();
+    sleep(Duration::from_millis(500));
+    km.mouse_move([-200, -200]).unwrap();
 }
 
 #[test]
