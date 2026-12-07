@@ -7,7 +7,7 @@ use super::{
     errors::{KMBoxNetConnectionError, KMBoxNetSendError},
     monitor::MonitorReport,
     session::{self, MouseButton, Packet, ReplyCheck, Session},
-    KMBoxNetConfig,
+    KMBoxNetConfig, TraceCurve, TRACE_MAX_STEPS,
 };
 use crate::{
     async_device::AsyncInputMiddlewareDeviceAction,
@@ -78,6 +78,20 @@ impl AsyncKMBoxNet {
         let packet = self
             .session
             .mouse_move_bezier(position, duration, control1, control2);
+        self.send(packet).await
+    }
+
+    /// See [`KMBoxNet::trace`](super::KMBoxNet::trace).
+    pub async fn trace(&mut self, curve: TraceCurve, steps: u8) -> Result<(), KMBoxNetSendError> {
+        let packet = self
+            .session
+            .trace(curve as u8, steps.clamp(1, TRACE_MAX_STEPS));
+        self.send(packet).await
+    }
+
+    /// See [`KMBoxNet::trace_off`](super::KMBoxNet::trace_off).
+    pub async fn trace_off(&mut self) -> Result<(), KMBoxNetSendError> {
+        let packet = self.session.trace(TraceCurve::Bezier as u8, 0);
         self.send(packet).await
     }
 

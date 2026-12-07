@@ -78,6 +78,12 @@ fn main() {
 Also available: `mouse_move_bezier`, `mask_mouse` / `mask_keyboard_key` / `unmask_all`
 (make the box ignore physical input), `reboot`.
 
+`trace` / `trace_off` switch the box's hardware curve correction (the vendor's `kmNet_Trace`).
+With it on, the box plays every `mouse_move` along a curve of up to 100 steps, so each move
+takes that much longer while the box still acknowledges it on receipt: moves sent faster than
+it plays them queue up inside it. Call `trace_off()` after connecting when moves have to land
+at once (the setting cannot be read back).
+
 ## KMBox A (USB HID)
 
 The VID and PID are shown on the box's display (`1A86`/`FE00` below are placeholders). On Linux your user needs write access to

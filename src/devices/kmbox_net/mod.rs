@@ -45,6 +45,21 @@ pub mod mouse_mask {
     pub const WHEEL: u8 = 0x80;
 }
 
+/// The curve the box's hardware correction plays moves along, see [`KMBoxNet::trace`]
+/// (`type` of the vendor's `kmNet_Trace`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TraceCurve {
+    Bezier = 0,
+    /// "Missile tracking" in the vendor library.
+    Missile = 1,
+    BezierRealtime = 2,
+    RmRt = 3,
+}
+
+/// Most steps the box takes for [`KMBoxNet::trace`].
+pub const TRACE_MAX_STEPS: u8 = 100;
+
 #[derive(Debug, Clone)]
 pub struct KMBoxNetConfig {
     pub ip: String,
@@ -221,6 +236,30 @@ impl KMBoxNet {
         let packet = self
             .session
             .mouse_move_bezier(position.into(), duration, control1, control2);
+        self.send(packet)
+    }
+
+    /// Turn on the box's hardware curve correction (the vendor's `kmNet_Trace`): the box
+    /// then plays every [`mouse_move`](Self::mouse_move) along `curve` in `steps` steps
+    /// (1 to [`TRACE_MAX_STEPS`]; the vendor recommends 16 to 50) instead of in one report.
+    /// More steps are smoother, but every move then takes that much longer, and the box
+    /// still acknowledges a move when it receives it, not when it has played it: moves
+    /// sent faster than it plays them queue up inside it.
+    ///
+    /// The vendor library does not say whether the box keeps this setting across
+    /// connections, and it cannot be read back. Call [`trace_off`](Self::trace_off) after
+    /// connecting when moves have to land at once.
+    pub fn trace(&mut self, curve: TraceCurve, steps: u8) -> Result<(), KMBoxNetSendError> {
+        let packet = self
+            .session
+            .trace(curve as u8, steps.clamp(1, TRACE_MAX_STEPS));
+        self.send(packet)
+    }
+
+    /// Turn the box's hardware curve correction off: every
+    /// [`mouse_move`](Self::mouse_move) goes out in one step again.
+    pub fn trace_off(&mut self) -> Result<(), KMBoxNetSendError> {
+        let packet = self.session.trace(TraceCurve::Bezier as u8, 0);
         self.send(packet)
     }
 
