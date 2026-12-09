@@ -199,6 +199,16 @@ impl Session {
         self.command(Cmd::UnmaskAll, 0, Payload::None)
     }
 
+    /// `kmNet_Trace`: the curve type in the top byte of `rand`, the step count below it.
+    /// 0 steps turns the hardware correction off.
+    pub fn trace(&mut self, curve: u8, steps: u8) -> Packet {
+        self.command(
+            Cmd::Trace,
+            u32::from(curve) << 24 | u32::from(steps),
+            Payload::None,
+        )
+    }
+
     pub fn monitor(&mut self, port: u16) -> io::Result<Packet> {
         if port == 0 {
             return Err(io::Error::new(

@@ -22,6 +22,8 @@ pub(crate) enum Cmd {
     Monitor = 0x2738_8020,
     MaskMouse = 0x2323_4343,
     UnmaskAll = 0x2334_4343,
+    /// `cmd_trace_enable`: the box's hardware curve correction (`kmNet_Trace`).
+    Trace = 0xbbcd_ddac,
 }
 
 pub(crate) const HEAD_LEN: usize = 16;

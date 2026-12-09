@@ -11,7 +11,7 @@ use std::{
 
 use input_middleware::{
     button_state::{ButtonState, MwheelState},
-    devices::kmbox_net::{mouse_mask, KMBoxNet, KMBoxNetConfig},
+    devices::kmbox_net::{mouse_mask, KMBoxNet, KMBoxNetConfig, TraceCurve},
     keyboardkeys::KeyboardKey,
     InputDevice, InputMiddleware,
 };
@@ -32,6 +32,7 @@ const BEZIER_MOVE: u32 = 0xa238_455a;
 const MONITOR: u32 = 0x2738_8020;
 const MASK_MOUSE: u32 = 0x2323_4343;
 const UNMASK_ALL: u32 = 0x2334_4343;
+const TRACE: u32 = 0xbbcd_ddac;
 
 /// A received packet, decoded just enough to assert on.
 #[derive(Debug, Clone)]
@@ -371,6 +372,30 @@ fn masking_physical_input() {
 }
 
 #[test]
+fn trace_sends_curve_and_steps_in_rand() {
+    let mock = MockBox::start(echo);
+    let mut km = mock.connect();
+    let expect = |rand: u32| {
+        let p = mock.next();
+        assert_eq!((p.len(), p.cmd(), p.rand()), (16, TRACE, rand));
+    };
+
+    // kmNet_Trace: rand = type << 24 | value
+    km.trace(TraceCurve::BezierRealtime, 25).unwrap();
+    expect(2 << 24 | 25);
+    km.trace(TraceCurve::RmRt, 16).unwrap();
+    expect(3 << 24 | 16);
+    // the box takes at most 100 steps; 0 would switch it off
+    km.trace(TraceCurve::Missile, 250).unwrap();
+    expect(1 << 24 | 100);
+    km.trace(TraceCurve::Bezier, 0).unwrap();
+    expect(1);
+    // a value of 0 turns the hardware correction off
+    km.trace_off().unwrap();
+    expect(0);
+}
+
+#[test]
 fn monitor_enables_reports_and_parses_them() {
     let mock = MockBox::start(echo);
     let mut km = mock.connect();
@@ -493,6 +518,12 @@ mod async_tests {
         km.mask_mouse(mouse_mask::WHEEL).await.unwrap();
         let p = mock.next();
         assert_eq!((p.cmd(), p.rand()), (MASK_MOUSE, 0x80));
+        km.trace(TraceCurve::Bezier, 30).await.unwrap();
+        let p = mock.next();
+        assert_eq!((p.len(), p.cmd(), p.rand()), (16, TRACE, 30));
+        km.trace_off().await.unwrap();
+        let p = mock.next();
+        assert_eq!((p.cmd(), p.rand()), (TRACE, 0));
     }
 
     #[tokio::test]
